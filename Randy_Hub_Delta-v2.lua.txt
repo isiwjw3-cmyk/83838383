@@ -1,0 +1,821 @@
+-- Randy Hub v2 | Delta Executor Compatible (MM2)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+-- ================= CONFIG & STATE =================
+local Config = {
+	HubName = "Randy",
+	Fly = false,
+	FlySpeed = 60,        -- 1 - 900
+	WalkSpeedEnabled = false,
+	WalkSpeed = 16,       -- 1 - 900
+	JumpPowerEnabled = false,
+	JumpPower = 50,       -- 1 - 900
+	InfiniteJump = false,
+
+	ESP_Role = false,
+	ESP_Tracer = false,
+	ESP_Circle = false,
+	ESP_Name = false,
+
+	Noclip = false,
+	AutoGrabGun = false,
+	KillAllKnife = false,
+	ShootMurderer = false,
+
+	AutoCoin = false,
+	CoinDelay = 0.50,
+	DangerRadius = 25,
+}
+
+local Logs = {
+	"-- Randy Hub v2 initialized",
+	"-- Accurate 3D-projected Tracer & Circle ESP enabled",
+}
+local function AddLog(msg)
+	table.insert(Logs, string.format("[%s] %s", os.date("%X"), tostring(msg)))
+	if #Logs > 200 then table.remove(Logs, 1) end
+end
+
+-- ================= ROLE DETECTION (MM2) =================
+local function HasTool(player, keywords)
+	local function checkContainer(container)
+		if not container then return false end
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") then
+				local n = string.lower(item.Name)
+				for _, kw in ipairs(keywords) do
+					if string.find(n, kw, 1, true) then
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end
+	return checkContainer(player:FindFirstChild("Backpack")) or checkContainer(player.Character)
+end
+
+local function GetRole(player)
+	if HasTool(player, {"knife", "มีด"}) then
+		return "Murderer", Color3.fromRGB(255, 65, 65)
+	elseif HasTool(player, {"gun", "revolver", "ปืน"}) then
+		return "Sheriff", Color3.fromRGB(65, 145, 255)
+	end
+	return "Innocent", Color3.fromRGB(65, 235, 120)
+end
+
+-- ================= ACCURATE BOUNDING BOX PROJECTION =================
+local function GetCharacterScreenBounds(char)
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not root then return nil end
+
+	local cf = root.CFrame
+	local size = Vector3.new(4.2, 6.2, 2.2)
+
+	-- ถ้ามี Humanoid และวัดขนาดจริงได้ ให้ใช้ขอบเขตจริงของตัวละคร
+	local minX, maxX = math.huge, -math.huge
+	local minY, maxY = math.huge, -math.huge
+	local anyVisible = false
+	local avgDepth = 0
+	local count = 0
+
+	local corners = {
+		Vector3.new(-size.X/2, -size.Y/2, -size.Z/2),
+		Vector3.new(-size.X/2, -size.Y/2,  size.Z/2),
+		Vector3.new(-size.X/2,  size.Y/2, -size.Z/2),
+		Vector3.new(-size.X/2,  size.Y/2,  size.Z/2),
+		Vector3.new( size.X/2, -size.Y/2, -size.Z/2),
+		Vector3.new( size.X/2, -size.Y/2,  size.Z/2),
+		Vector3.new( size.X/2,  size.Y/2, -size.Z/2),
+		Vector3.new( size.X/2,  size.Y/2,  size.Z/2),
+	}
+
+	for _, offset in ipairs(corners) do
+		local worldPos = cf:PointToWorldSpace(offset)
+		local screenPos, onScreen = Camera:WorldToViewportPoint(worldPos)
+		if screenPos.Z > 0 then
+			anyVisible = true
+			if screenPos.X < minX then minX = screenPos.X end
+			if screenPos.X > maxX then maxX = screenPos.X end
+			if screenPos.Y < minY then minY = screenPos.Y end
+			if screenPos.Y > maxY then maxY = screenPos.Y end
+			avgDepth += screenPos.Z
+			count += 1
+			if not onScreen then
+				-- ยังคำนวณต่อได้เพื่อไม่ให้กรอบขาดขอบจอ
+			end
+		end
+	end
+
+	if not anyVisible or count == 0 then return nil end
+
+	local center = Vector2.new((minX + maxX) * 0.5, (minY + maxY) * 0.5)
+	local width = math.max(maxX - minX, 8)
+	local height = math.max(maxY - minY, 14)
+
+	-- จุดยึดที่ตัวผู้เล่น: กึ่งกลางลำตัว, ขอบบนหัว, ขอบล่างเท้า
+	local headPos, headVis = Camera:WorldToViewportPoint((cf * CFrame.new(0, 3.0, 0)).Position)
+	local footPos, footVis = Camera:WorldToViewportPoint((cf * CFrame.new(0, -3.1, 0)).Position)
+
+	local topPt = headVis and Vector2.new(headPos.X, headPos.Y) or Vector2.new(center.X, minY)
+	local botPt = footVis and Vector2.new(footPos.X, footPos.Y) or Vector2.new(center.X, maxY)
+
+	return {
+		Center = center,
+		Top = topPt,
+		Bottom = botPt,
+		MinX = minX,
+		MaxX = maxX,
+		MinY = minY,
+		MaxY = maxY,
+		Width = width,
+		Height = height,
+		Depth = avgDepth / count,
+	}
+end
+
+-- ================= GUI BUILDER =================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "RandyHubGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+local ToggleCircle = Instance.new("TextButton")
+ToggleCircle.Name = "ToggleCircle"
+ToggleCircle.Size = UDim2.fromOffset(58, 58)
+ToggleCircle.Position = UDim2.new(0, 18, 0.5, -29)
+ToggleCircle.BackgroundColor3 = Color3.fromRGB(24, 26, 34)
+ToggleCircle.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleCircle.Text = "☞"
+ToggleCircle.TextSize = 24
+ToggleCircle.Font = Enum.Font.GothamBold
+ToggleCircle.Active = true
+ToggleCircle.Draggable = true
+ToggleCircle.Parent = ScreenGui
+Instance.new("UICorner", ToggleCircle).CornerRadius = UDim.new(1, 0)
+local ToggleStroke = Instance.new("UIStroke", ToggleCircle)
+ToggleStroke.Color = Color3.fromRGB(110, 140, 255)
+ToggleStroke.Thickness = 2
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.fromOffset(560, 340)
+MainFrame.Position = UDim2.fromScale(0.5, 0.5)
+MainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+MainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 12)
+local MainStroke = Instance.new("UIStroke", MainFrame)
+MainStroke.Color = Color3.fromRGB(55, 62, 82)
+MainStroke.Thickness = 1.5
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 56)
+Header.BackgroundColor3 = Color3.fromRGB(25, 28, 37)
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 12)
+
+local Avatar = Instance.new("ImageLabel")
+Avatar.Size = UDim2.fromOffset(40, 40)
+Avatar.Position = UDim2.fromOffset(12, 8)
+Avatar.BackgroundColor3 = Color3.fromRGB(40, 44, 58)
+pcall(function()
+	Avatar.Image = Players:GetUserThumbnailAsync(LocalPlayer.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+end)
+Avatar.Parent = Header
+Instance.new("UICorner", Avatar).CornerRadius = UDim.new(1, 0)
+
+local UserLabel = Instance.new("TextLabel")
+UserLabel.Size = UDim2.new(0, 260, 0, 40)
+UserLabel.Position = UDim2.fromOffset(60, 8)
+UserLabel.BackgroundTransparency = 1
+UserLabel.TextXAlignment = Enum.TextXAlignment.Left
+UserLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
+UserLabel.Font = Enum.Font.GothamBold
+UserLabel.TextSize = 14
+UserLabel.Text = "◈ " .. LocalPlayer.DisplayName .. "  |  " .. Config.HubName
+UserLabel.Parent = Header
+
+local ModeBtn = Instance.new("TextButton")
+ModeBtn.Size = UDim2.fromOffset(54, 34)
+ModeBtn.Position = UDim2.new(1, -104, 0, 11)
+ModeBtn.BackgroundColor3 = Color3.fromRGB(42, 48, 66)
+ModeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ModeBtn.Font = Enum.Font.GothamBold
+ModeBtn.TextSize = 15
+ModeBtn.Text = "▶"
+ModeBtn.Parent = Header
+Instance.new("UICorner", ModeBtn).CornerRadius = UDim.new(0, 8)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.fromOffset(36, 34)
+CloseBtn.Position = UDim2.new(1, -44, 0, 11)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(165, 52, 62)
+CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 14
+CloseBtn.Text = "X"
+CloseBtn.Parent = Header
+Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 8)
+
+local HubBody = Instance.new("Frame")
+HubBody.Size = UDim2.new(1, -16, 1, -68)
+HubBody.Position = UDim2.fromOffset(8, 62)
+HubBody.BackgroundTransparency = 1
+HubBody.Parent = MainFrame
+
+local CatPanel = Instance.new("ScrollingFrame")
+CatPanel.Size = UDim2.new(0, 155, 1, 0)
+CatPanel.BackgroundColor3 = Color3.fromRGB(23, 26, 34)
+CatPanel.ScrollBarThickness = 3
+CatPanel.Parent = HubBody
+Instance.new("UICorner", CatPanel).CornerRadius = UDim.new(0, 10)
+local CatLayout = Instance.new("UIListLayout", CatPanel)
+CatLayout.Padding = UDim.new(0, 6)
+
+local FuncPanel = Instance.new("ScrollingFrame")
+FuncPanel.Size = UDim2.new(1, -165, 1, 0)
+FuncPanel.Position = UDim2.fromOffset(165, 0)
+FuncPanel.BackgroundColor3 = Color3.fromRGB(23, 26, 34)
+FuncPanel.ScrollBarThickness = 4
+FuncPanel.AutomaticCanvasSize = Enum.AutomaticSize.Y
+FuncPanel.CanvasSize = UDim2.new(0, 0, 0, 0)
+FuncPanel.Parent = HubBody
+Instance.new("UICorner", FuncPanel).CornerRadius = UDim.new(0, 10)
+local FuncLayout = Instance.new("UIListLayout", FuncPanel)
+FuncLayout.Padding = UDim.new(0, 8)
+
+local CodeBody = Instance.new("ScrollingFrame")
+CodeBody.Size = UDim2.new(1, -16, 1, -68)
+CodeBody.Position = UDim2.fromOffset(8, 62)
+CodeBody.BackgroundColor3 = Color3.fromRGB(13, 15, 20)
+CodeBody.ScrollBarThickness = 5
+CodeBody.AutomaticCanvasSize = Enum.AutomaticSize.Y
+CodeBody.CanvasSize = UDim2.new(0, 0, 0, 0)
+CodeBody.Visible = false
+CodeBody.Parent = MainFrame
+Instance.new("UICorner", CodeBody).CornerRadius = UDim.new(0, 10)
+
+local CodeText = Instance.new("TextLabel")
+CodeText.Size = UDim2.new(1, -16, 0, 0)
+CodeText.Position = UDim2.fromOffset(8, 8)
+CodeText.AutomaticSize = Enum.AutomaticSize.Y
+CodeText.BackgroundTransparency = 1
+CodeText.TextXAlignment = Enum.TextXAlignment.Left
+CodeText.TextYAlignment = Enum.TextYAlignment.Top
+CodeText.TextWrapped = true
+CodeText.Font = Enum.Font.Code
+CodeText.TextSize = 12
+CodeText.TextColor3 = Color3.fromRGB(130, 240, 165)
+CodeText.Parent = CodeBody
+
+local isCodeMode = false
+local function RefreshCodeView()
+	CodeText.Text = table.concat(Logs, "\n") .. "\n\n-- Active Config:\n" .. string.format(
+		"Fly=%s (%d) | Speed=%s (%d) | Jump=%s (%d) | InfJump=%s\nESP[Role=%s,Line=%s,Circle=%s,Name=%s]\nNoclip=%s | AutoGun=%s | KillKnife=%s | ShootMurd=%s | AutoCoin=%s",
+		tostring(Config.Fly), Config.FlySpeed,
+		tostring(Config.WalkSpeedEnabled), Config.WalkSpeed,
+		tostring(Config.JumpPowerEnabled), Config.JumpPower,
+		tostring(Config.InfiniteJump),
+		tostring(Config.ESP_Role), tostring(Config.ESP_Tracer), tostring(Config.ESP_Circle), tostring(Config.ESP_Name),
+		tostring(Config.Noclip), tostring(Config.AutoGrabGun), tostring(Config.KillAllKnife), tostring(Config.ShootMurderer), tostring(Config.AutoCoin)
+	)
+end
+
+ModeBtn.MouseButton1Click:Connect(function()
+	isCodeMode = not isCodeMode
+	HubBody.Visible = not isCodeMode
+	CodeBody.Visible = isCodeMode
+	ModeBtn.Text = isCodeMode and "||" or "▶"
+	if isCodeMode then RefreshCodeView() end
+end)
+
+local function SetGuiOpen(open)
+	MainFrame.Visible = open
+	ToggleCircle.Text = open and "🖐" or "☞"
+end
+
+ToggleCircle.MouseButton1Click:Connect(function()
+	SetGuiOpen(not MainFrame.Visible)
+end)
+CloseBtn.MouseButton1Click:Connect(function()
+	SetGuiOpen(false)
+end)
+
+local Pages = {}
+local function CreateCategory(name)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, -10, 0, 36)
+	btn.Position = UDim2.fromOffset(5, 0)
+	btn.BackgroundColor3 = Color3.fromRGB(34, 39, 52)
+	btn.TextColor3 = Color3.fromRGB(235, 240, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 13
+	btn.Text = "หมวดหมู่: " .. name
+	btn.Parent = CatPanel
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+	local page = Instance.new("Frame")
+	page.Size = UDim2.new(1, -12, 0, 0)
+	page.AutomaticSize = Enum.AutomaticSize.Y
+	page.BackgroundTransparency = 1
+	page.Visible = false
+	page.Parent = FuncPanel
+	local layout = Instance.new("UIListLayout", page)
+	layout.Padding = UDim.new(0, 8)
+
+	Pages[name] = page
+	btn.MouseButton1Click:Connect(function()
+		for _, p in pairs(Pages) do p.Visible = false end
+		page.Visible = true
+	end)
+	return page
+end
+
+local function AddToggle(page, label, key, onChange)
+	local row = Instance.new("TextButton")
+	row.Size = UDim2.new(1, 0, 0, 38)
+	row.BackgroundColor3 = Color3.fromRGB(34, 38, 50)
+	row.TextColor3 = Color3.fromRGB(245, 247, 255)
+	row.Font = Enum.Font.GothamMedium
+	row.TextSize = 13
+	row.Parent = page
+	Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+
+	local function paint()
+		local active = Config[key]
+		row.Text = string.format("%s : %s", label, active and "เปิด" or "ปิด")
+		row.BackgroundColor3 = active and Color3.fromRGB(48, 118, 86) or Color3.fromRGB(34, 38, 50)
+	end
+	paint()
+
+	row.MouseButton1Click:Connect(function()
+		Config[key] = not Config[key]
+		paint()
+		AddLog(label .. " -> " .. tostring(Config[key]))
+		if onChange then onChange(Config[key]) end
+	end)
+end
+
+local function AddNumberBox(page, label, key, minVal, maxVal)
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(1, 0, 0, 38)
+	frame.BackgroundColor3 = Color3.fromRGB(29, 33, 44)
+	frame.Parent = page
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(0.65, -8, 1, 0)
+	lbl.Position = UDim2.fromOffset(8, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.TextColor3 = Color3.fromRGB(215, 222, 240)
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 12
+	lbl.Text = string.format("%s (%d-%d)", label, minVal, maxVal)
+	lbl.Parent = frame
+
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(0.32, 0, 0.72, 0)
+	box.Position = UDim2.new(0.66, 0, 0.14, 0)
+	box.BackgroundColor3 = Color3.fromRGB(18, 21, 29)
+	box.TextColor3 = Color3.fromRGB(130, 220, 255)
+	box.Font = Enum.Font.GothamBold
+	box.TextSize = 12
+	box.Text = tostring(Config[key])
+	box.Parent = frame
+	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+
+	box.FocusLost:Connect(function()
+		local n = tonumber(box.Text)
+		if n then
+			n = math.clamp(math.floor(n), minVal, maxVal)
+			Config[key] = n
+			box.Text = tostring(n)
+			AddLog(label .. " = " .. tostring(n))
+		else
+			box.Text = tostring(Config[key])
+		end
+	end)
+end
+
+local MovePage = CreateCategory("การเคลื่อนที่")
+local EspPage  = CreateCategory("ESP")
+local CorePage = CreateCategory("ฟังชั่นจำเป็น")
+local FarmPage = CreateCategory("ฟาร์ม")
+MovePage.Visible = true
+
+AddToggle(MovePage, "บิน (หันตามหน้าจอ)", "Fly")
+AddNumberBox(MovePage, "ความเร็วบิน", "FlySpeed", 1, 900)
+AddToggle(MovePage, "วิ่งไว", "WalkSpeedEnabled")
+AddNumberBox(MovePage, "ความเร็ววิ่ง", "WalkSpeed", 1, 900)
+AddToggle(MovePage, "กระโดดสูง", "JumpPowerEnabled")
+AddNumberBox(MovePage, "ความสูงกระโดด", "JumpPower", 1, 900)
+AddToggle(MovePage, "กระโดดไม่จำกัด", "InfiniteJump")
+
+AddToggle(EspPage, "ESP บทบาท", "ESP_Role")
+AddToggle(EspPage, "ESP เส้นลากไปยังผู้เล่น", "ESP_Tracer")
+AddToggle(EspPage, "ESP วงกลมรอบตัวผู้เล่น", "ESP_Circle")
+AddToggle(EspPage, "ESP ชื่อผู้เล่น", "ESP_Name")
+
+AddToggle(CorePage, "ทะลุกำแพง", "Noclip")
+AddToggle(CorePage, "ดูดปืนเข้าตัวอัตโนมัติ", "AutoGrabGun")
+AddToggle(CorePage, "ปาดทีเดียวตายยกเซิร์ฟ", "KillAllKnife")
+AddToggle(CorePage, "ยิงตรงไหนก็โดนฆาตกร", "ShootMurderer")
+
+AddToggle(FarmPage, "ฟาร์มเหรียญอัตโนมัติ (MM2 / Xmas)", "AutoCoin")
+
+-- ================= MOVEMENT LOGIC =================
+local flyBV, flyBG
+local function StopFly()
+	if flyBV then flyBV:Destroy() flyBV = nil end
+	if flyBG then flyBG:Destroy() flyBG = nil end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then hum.PlatformStand = false end
+end
+
+UserInputService.JumpRequest:Connect(function()
+	if Config.InfiniteJump then
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+	end
+end)
+
+-- ================= ESP DRAWING (DRAWING + UI FALLBACK) =================
+local HasDrawing = (typeof(Drawing) == "table" and typeof(Drawing.new) == "function")
+local EspCache = {}
+
+local EspGui = Instance.new("ScreenGui")
+EspGui.Name = "Randy_ESP_Fallback"
+EspGui.ResetOnSpawn = false
+EspGui.IgnoreGuiInset = true
+EspGui.Parent = ScreenGui
+
+local function GetEsp(player)
+	if EspCache[player] then return EspCache[player] end
+
+	local entry = {
+		Line = nil,
+		Circle = nil,
+		UiLine = nil,
+		UiCircle = nil,
+	}
+
+	if HasDrawing then
+		local okLine, line = pcall(function() return Drawing.new("Line") end)
+		if okLine and line then
+			line.Thickness = 2
+			line.Transparency = 1
+			entry.Line = line
+		end
+		local okCircle, circle = pcall(function() return Drawing.new("Circle") end)
+		if okCircle and circle then
+			circle.Thickness = 2.2
+			circle.NumSides = 64
+			circle.Filled = false
+			circle.Transparency = 1
+			entry.Circle = circle
+		end
+	end
+
+	-- Fallback UI เส้น + วงกลมกรณีตัวรันไม่รองรับ Drawing บางตัว
+	if not entry.Line then
+		local f = Instance.new("Frame")
+		f.AnchorPoint = Vector2.new(0.5, 0)
+		f.BorderSizePixel = 0
+		f.Visible = false
+		f.Parent = EspGui
+		entry.UiLine = f
+	end
+
+	if not entry.Circle then
+		local c = Instance.new("Frame")
+		c.AnchorPoint = Vector2.new(0.5, 0.5)
+		c.BackgroundTransparency = 1
+		c.Visible = false
+		c.Parent = EspGui
+		Instance.new("UICorner", c).CornerRadius = UDim.new(1, 0)
+		local s = Instance.new("UIStroke", c)
+		s.Thickness = 2.2
+		entry.UiCircle = c
+	end
+
+	EspCache[player] = entry
+	return entry
+end
+
+local function HideEspEntry(d)
+	if d.Line then d.Line.Visible = false end
+	if d.Circle then d.Circle.Visible = false end
+	if d.UiLine then d.UiLine.Visible = false end
+	if d.UiCircle then d.UiCircle.Visible = false end
+end
+
+local function ClearEsp(player)
+	local d = EspCache[player]
+	if d then
+		if d.Line then pcall(function() d.Line:Remove() end) end
+		if d.Circle then pcall(function() d.Circle:Remove() end) end
+		if d.UiLine then d.UiLine:Destroy() end
+		if d.UiCircle then d.UiCircle:Destroy() end
+		EspCache[player] = nil
+	end
+end
+Players.PlayerRemoving:Connect(ClearEsp)
+
+local function RefreshHighlight(player, roleColor, enabled)
+	local char = player.Character
+	if not char then return end
+	local hl = char:FindFirstChild("Randy_ESP_HL")
+	if enabled then
+		if not hl then
+			hl = Instance.new("Highlight")
+			hl.Name = "Randy_ESP_HL"
+			hl.Parent = char
+		end
+		hl.FillColor = roleColor
+		hl.OutlineColor = roleColor
+		hl.FillTransparency = 0.45
+	elseif hl then
+		hl:Destroy()
+	end
+end
+
+local function RefreshNameTag(player, roleColor, enabled)
+	local char = player.Character
+	local head = char and char:FindFirstChild("Head")
+	if not head then return end
+	local bg = head:FindFirstChild("Randy_NameTag")
+	if enabled then
+		if not bg then
+			bg = Instance.new("BillboardGui")
+			bg.Name = "Randy_NameTag"
+			bg.Size = UDim2.fromOffset(140, 30)
+			bg.StudsOffset = Vector3.new(0, 3.6, 0)
+			bg.AlwaysOnTop = true
+			bg.Parent = head
+			local tl = Instance.new("TextLabel")
+			tl.Name = "Label"
+			tl.Size = UDim2.fromScale(1, 1)
+			tl.BackgroundTransparency = 1
+			tl.Font = Enum.Font.GothamBold
+			tl.TextSize = 13
+			tl.TextStrokeTransparency = 0.3
+			tl.Parent = bg
+		end
+		bg.Label.Text = player.DisplayName
+		bg.Label.TextColor3 = roleColor
+	elseif bg then
+		bg:Destroy()
+	end
+end
+
+-- ================= CORE / FARM LOOPS =================
+task.spawn(function()
+	while task.wait(0.25) do
+		local char = LocalPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+
+		if Config.AutoGrabGun and root then
+			for _, obj in ipairs(Workspace:GetDescendants()) do
+				if obj:IsA("BasePart") and string.find(string.lower(obj.Name), "gun") then
+					if obj.Parent and obj.Parent:FindFirstChild("TouchInterest") then
+						obj.CFrame = root.CFrame
+					end
+				end
+			end
+		end
+
+		if Config.KillAllKnife and char then
+			local knife = char:FindFirstChildWhichIsA("Tool")
+			if knife and string.find(string.lower(knife.Name), "knife") then
+				for _, p in ipairs(Players:GetPlayers()) do
+					if p ~= LocalPlayer and p.Character then
+						local tRoot = p.Character:FindFirstChild("HumanoidRootPart")
+						if tRoot and root and firetouchinterest then
+							pcall(function()
+								firetouchinterest(tRoot, knife:FindFirstChild("Handle") or root, 0)
+								firetouchinterest(tRoot, knife:FindFirstChild("Handle") or root, 1)
+							end)
+						end
+					end
+				end
+			end
+		end
+
+		if Config.ShootMurderer and char then
+			local gun = char:FindFirstChildWhichIsA("Tool")
+			if gun and (string.find(string.lower(gun.Name), "gun") or string.find(string.lower(gun.Name), "revolver")) then
+				for _, p in ipairs(Players:GetPlayers()) do
+					if p ~= LocalPlayer then
+						local role = GetRole(p)
+						if role == "Murderer" and p.Character and p.Character:FindFirstChild("Head") then
+							for _, rem in ipairs(gun:GetDescendants()) do
+								if rem:IsA("RemoteEvent") then
+									pcall(function() rem:FireServer(p.Character.Head.Position, p.Character.Head) end)
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while task.wait(0.15) do
+		if not Config.AutoCoin then continue end
+		local char = LocalPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not root then continue end
+
+		local coins = {}
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("BasePart") then
+				local n = string.lower(obj.Name)
+				if n == "coin_server" or string.find(n, "coin") or string.find(n, "candy") or string.find(n, "snowflake") or string.find(n, "xmas") then
+					table.insert(coins, obj)
+				end
+			end
+		end
+
+		local murdPos
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LocalPlayer and GetRole(p) == "Murderer" and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
+				murdPos = p.Character.HumanoidRootPart.Position
+				break
+			end
+		end
+
+		local targetCoin, bestScore = nil, -math.huge
+		for _, coin in ipairs(coins) do
+			if coin.Parent then
+				local distSelf = (coin.Position - root.Position).Magnitude
+				local score = -distSelf
+				if murdPos then
+					local distMurd = (coin.Position - murdPos).Magnitude
+					if distMurd < Config.DangerRadius then
+						score -= 10000
+					else
+						score += distMurd * 2.5
+					end
+				end
+				if score > bestScore then
+					bestScore = score
+					targetCoin = coin
+				end
+			end
+		end
+
+		if targetCoin then
+			local prevFly = Config.Fly
+			Config.Fly = true
+			local startTime = os.clock()
+			while targetCoin.Parent and Config.AutoCoin and (os.clock() - startTime) < 3 do
+				local pos = targetCoin.Position
+				local dir = (pos - root.Position)
+				if dir.Magnitude < 3.5 then break end
+				root.CFrame = CFrame.new(root.Position + dir.Unit * math.min(dir.Magnitude, Config.FlySpeed * 0.08))
+				task.wait(0.05)
+			end
+			Config.Fly = prevFly
+
+			local dangerNear = false
+			if murdPos and (root.Position - murdPos).Magnitude <= Config.DangerRadius then
+				dangerNear = true
+			end
+			if not dangerNear then
+				task.wait(Config.CoinDelay)
+			end
+		end
+	end
+end)
+
+-- ================= RENDER LOOP =================
+RunService.RenderStepped:Connect(function()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+
+	if hum then
+		if Config.WalkSpeedEnabled then hum.WalkSpeed = Config.WalkSpeed end
+		if Config.JumpPowerEnabled then
+			hum.UseJumpPower = true
+			hum.JumpPower = Config.JumpPower
+		end
+	end
+
+	if char and Config.Noclip then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				part.CanCollide = false
+			end
+		end
+	end
+
+	if Config.Fly and root and hum then
+		if not flyBV then
+			flyBV = Instance.new("BodyVelocity")
+			flyBV.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+			flyBV.Parent = root
+		end
+		if not flyBG then
+			flyBG = Instance.new("BodyGyro")
+			flyBG.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+			flyBG.P = 1e4
+			flyBG.Parent = root
+		end
+		hum.PlatformStand = true
+		local moveDir = hum.MoveDirection
+		local camLook = Camera.CFrame.LookVector
+		local forwardDot = moveDir:Dot(Vector3.new(camLook.X, 0, camLook.Z).Unit)
+		if forwardDot ~= forwardDot then forwardDot = 0 end
+
+		local verticalVel = 0
+		if moveDir.Magnitude > 0.05 then
+			verticalVel = camLook.Y * forwardDot * Config.FlySpeed
+		end
+		flyBV.Velocity = Vector3.new(moveDir.X * Config.FlySpeed, verticalVel, moveDir.Z * Config.FlySpeed)
+		flyBG.CFrame = CFrame.lookAt(root.Position, root.Position + camLook)
+	else
+		StopFly()
+	end
+
+	local topCenter = Vector2.new(Camera.ViewportSize.X * 0.5, 0)
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p == LocalPlayer then continue end
+		local role, color = GetRole(p)
+		RefreshHighlight(p, color, Config.ESP_Role)
+		RefreshNameTag(p, color, Config.ESP_Name)
+
+		local d = GetEsp(p)
+		local pChar = p.Character
+		local bounds = (pChar and (Config.ESP_Tracer or Config.ESP_Circle)) and GetCharacterScreenBounds(pChar) or nil
+
+		if not bounds then
+			HideEspEntry(d)
+		else
+			-- จุดปลายเส้น: ต่อตรงเข้าขอบบนของตัวผู้เล่น (หรือขอบวงกลมเมื่อเปิดวงกลม)
+			local radius = math.clamp(math.max(bounds.Width, bounds.Height) * 0.56, 14, 240)
+			local tracerTarget = Config.ESP_Circle
+				and Vector2.new(bounds.Center.X, math.max(bounds.Center.Y - radius, 0))
+				or bounds.Top
+
+			if Config.ESP_Tracer then
+				if d.Line then
+					d.Line.Visible = true
+					d.Line.From = topCenter
+					d.Line.To = tracerTarget
+					d.Line.Color = color
+				elseif d.UiLine then
+					local delta = tracerTarget - topCenter
+					local len = delta.Magnitude
+					local angle = math.deg(math.atan2(delta.Y, delta.X)) - 90
+					d.UiLine.Visible = true
+					d.UiLine.BackgroundColor3 = color
+					d.UiLine.Size = UDim2.fromOffset(2, len)
+					d.UiLine.Position = UDim2.fromOffset((topCenter.X + tracerTarget.X) * 0.5, (topCenter.Y + tracerTarget.Y) * 0.5)
+					d.UiLine.Rotation = angle
+				end
+			else
+				if d.Line then d.Line.Visible = false end
+				if d.UiLine then d.UiLine.Visible = false end
+			end
+
+			if Config.ESP_Circle then
+				if d.Circle then
+					d.Circle.Visible = true
+					d.Circle.Position = bounds.Center
+					d.Circle.Radius = radius
+					d.Circle.Color = color
+				elseif d.UiCircle then
+					d.UiCircle.Visible = true
+					d.UiCircle.Size = UDim2.fromOffset(radius * 2, radius * 2)
+					d.UiCircle.Position = UDim2.fromOffset(bounds.Center.X, bounds.Center.Y)
+					local stroke = d.UiCircle:FindFirstChildOfClass("UIStroke")
+					if stroke then stroke.Color = color end
+				end
+			else
+				if d.Circle then d.Circle.Visible = false end
+				if d.UiCircle then d.UiCircle.Visible = false end
+			end
+		end
+	end
+
+	if isCodeMode then RefreshCodeView() end
+end)
